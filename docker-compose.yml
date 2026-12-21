@@ -1,0 +1,35 @@
+services:
+  backend:
+    build: ./backend
+    ports:
+      - "8000:8000"
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      DATABASE_URL: ${DATABASE_URL:-sqlite:///./armar.db}
+      CORS_ORIGINS: ${CORS_ORIGINS:-["http://localhost:3000","http://127.0.0.1:3000"]}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
+      APPROVAL_THRESHOLD: ${APPROVAL_THRESHOLD:-80}
+      ARMAR_DECOY_KEY: ${ARMAR_DECOY_KEY:-armar-local-decoy-key}
+
+  decoy:
+    build: ./deception
+    ports:
+      - "8081:8081"
+      - "2222:2222"
+    environment:
+      BACKEND_URL: http://backend:8000
+      PUBLIC_BASE_URL: http://localhost:8081
+      ARMAR_DECOY_KEY: ${ARMAR_DECOY_KEY:-armar-local-decoy-key}
+      DECOY_HOST: 0.0.0.0
+    depends_on:
+      - backend
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "3000:3000"
+    environment:
+      NEXT_PUBLIC_API_URL: http://localhost:8000
+    depends_on:
+      - backend
