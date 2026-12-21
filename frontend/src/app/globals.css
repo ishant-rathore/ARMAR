@@ -1,0 +1,89 @@
+@import "tailwindcss";
+
+/* ARMAR design tokens V1.1 (deep navy + cyan). Source: docs/UI_DESIGN_SYSTEM.md */
+@theme inline {
+  --color-abyss: #070c18;
+  --color-navy: #0d1729;
+  --color-hull: #12203a;
+  --color-edge: #1f3352;
+  --color-ice: #f1f5fb;
+  --color-fog: #8ea3c0;
+  --color-cyan: #22d3ee;
+  --color-red: #f87171;
+  --color-emerald: #34d399;
+  --color-amber: #fbbf24;
+
+  --font-display: var(--font-geist), ui-sans-serif, system-ui, sans-serif;
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-jetbrains), ui-monospace, monospace;
+}
+
+body {
+  background:
+    radial-gradient(1100px 380px at 50% -140px, rgba(34, 211, 238, 0.12), transparent 70%),
+    var(--color-abyss);
+  color: var(--color-ice);
+}
+
+/* Threat matrix animations */
+
+/* Moving dashes along attack and capture paths. */
+@keyframes armar-dash {
+  to {
+    stroke-dashoffset: -120;
+  }
+}
+.armar-flow {
+  animation: armar-dash 1.6s linear infinite;
+}
+
+/* Soft pulse for shields, cores and nodes. */
+@keyframes armar-pulse {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+.armar-pulse {
+  animation: armar-pulse 2.2s ease-in-out infinite;
+}
+
+/* Radar sweep around the shield core. */
+@keyframes armar-scan {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+.armar-scan {
+  transform-origin: 360px 170px;
+  transform-box: view-box;
+  animation: armar-scan 6s linear infinite;
+}
+
+/* Slow drift for the grid background. */
+@keyframes armar-grid-drift {
+  from {
+    transform: translateY(0);
+  }
+  to {
+    transform: translateY(30px);
+  }
+}
+.armar-grid-drift {
+  animation: armar-grid-drift 4s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .armar-flow,
+  .armar-pulse,
+  .armar-scan,
+  .armar-grid-drift {
+    animation: none;
+  }
+}
