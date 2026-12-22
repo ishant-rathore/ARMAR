@@ -40,7 +40,7 @@ export function GeminiConfigCard({
 }) {
   const [cfg, setCfg] = useState<AIConfigStatus | null>(null);
   const [apiKeyInput, setApiKeyInput] = useState("");
-  const [model, setModel] = useState("gemini-2.5-flash");
+  const [model, setModel] = useState("gemini-3.5-flash-lite");
   const [showKey, setShowKey] = useState(false);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -160,7 +160,7 @@ export function GeminiConfigCard({
         <div>
           <label className="mb-1 block text-[10px] text-fog uppercase">Selected Model</label>
           <select value={model} onChange={(e) => setModel(e.target.value)} className="w-full rounded-lg border border-edge bg-[#04110e] px-3 py-2 text-ice">
-            {(cfg?.available_models ?? ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]).map((m) => (
+            {(cfg?.available_models ?? ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.5-flash"]).map((m) => (
               <option key={m} value={m}>{m}</option>
             ))}
           </select>

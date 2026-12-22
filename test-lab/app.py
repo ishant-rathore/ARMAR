@@ -261,22 +261,35 @@ async def push_telemetry(
             }
         ]
     }
-    try:
-        async with httpx.AsyncClient(timeout=4.0) as client:
-            resp = await client.post(
-                f"{ARMAR_API_URL}/api/events/ingest",
-                headers={"X-Decoy-Key": ARMAR_KEY},
-                json=payload,
-            )
-            LAST_PUSH_OK = resp.status_code < 400
-            if LAST_PUSH_OK:
-                EVENTS_SENT += 1
-                LAST_PUSH_ERROR = None
-            else:
+    # ARMAR runs Gemini analysis during ingest, so a push can take several seconds.
+    # Allow enough time and retry once so real events are never dropped on a slow LLM call.
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            async with httpx.AsyncClient(timeout=25.0) as client:
+                resp = await client.post(
+                    f"{ARMAR_API_URL}/api/events/ingest",
+                    headers={"X-Decoy-Key": ARMAR_KEY},
+                    json=payload,
+                )
+                LAST_PUSH_OK = resp.status_code < 400
+                if LAST_PUSH_OK:
+                    EVENTS_SENT += 1
+                    LAST_PUSH_ERROR = None
+                    return
                 LAST_PUSH_ERROR = f"HTTP {resp.status_code}"
-    except Exception as exc:
-        LAST_PUSH_OK = False
-        LAST_PUSH_ERROR = str(exc)[:120]
+                return
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0:
+                await asyncio.sleep(0.5)
+    LAST_PUSH_OK = False
+    LAST_PUSH_ERROR = (str(last_exc) or type(last_exc).__name__)[:120]
+
+
+def queue_telemetry(*args: Any, **kwargs: Any) -> None:
+    """Fire-and-forget telemetry push so storefront responses stay fast."""
+    asyncio.create_task(push_telemetry(*args, **kwargs))
 
 
 async def heartbeat_loop() -> None:
@@ -643,13 +656,13 @@ async def search_page(request: Request, q: str = Query(default="")):
     findings: list[str] = []
     if q and SQLI_RE.search(q):
         findings.append("SQL Injection pattern detected by the store's security sensor (OWASP A03).")
-        await push_telemetry(
+        queue_telemetry(
             "sql_injection_attempt", ip, "GET", "/search", severity_hint="high",
             detail={"category": "sql_injection", "query_length": len(q), "owasp": "A03:2021"},
         )
     if q and XSS_RE.search(q):
         findings.append("XSS pattern detected and safely escaped (OWASP A03).")
-        await push_telemetry(
+        queue_telemetry(
             "xss_attempt", ip, "GET", "/search", severity_hint="high",
             detail={"category": "xss", "query_length": len(q), "owasp": "A03:2021"},
         )
@@ -744,7 +757,7 @@ async def api_get_order(order_id: int, request: Request):
         raise HTTPException(status_code=404, detail="Synthetic order not found")
     # Intentional IDOR sink (LAB ONLY): any visitor can read another user's synthetic order.
     if user != row[1]:
-        await push_telemetry(
+        queue_telemetry(
             "idor_attempt", ip, "GET", f"/api/orders/{order_id}", severity_hint="high",
             user=user,
             detail={"category": "idor", "requested_id": order_id, "owner": row[1], "owasp": "A01:2021"},
@@ -775,7 +788,7 @@ async def login_submit(request: Request, username: str = Form(...), password: st
     ip = _client_ip(request)
     # Controlled SQLi pattern detection on login input
     if SQLI_RE.search(username) or SQLI_RE.search(password):
-        await push_telemetry(
+        queue_telemetry(
             "sql_injection_attempt", ip, "POST", "/login", severity_hint="high", user=username[:64],
             detail={"category": "sql_injection", "owasp": "A03:2021-Injection", "pattern_matched": True},
         )
@@ -789,7 +802,7 @@ async def login_submit(request: Request, username: str = Form(...), password: st
     if not row:
         FAILED_LOGINS[ip] += 1
         evt_type = "brute_force" if FAILED_LOGINS[ip] >= 5 else "auth_failure"
-        await push_telemetry(
+        queue_telemetry(
             evt_type, ip, "POST", "/login", severity_hint="high" if evt_type == "brute_force" else "medium",
             user=username[:64], detail={"failed_count": FAILED_LOGINS[ip], "category": "broken_auth_bruteforce"},
         )
@@ -801,7 +814,7 @@ async def login_submit(request: Request, username: str = Form(...), password: st
         return JSONResponse(status_code=401, content={"error": "Invalid credentials", "attempts": FAILED_LOGINS[ip]})
 
     FAILED_LOGINS[ip] = 0
-    await push_telemetry("normal_login_success", ip, "POST", "/login", severity_hint="low", user=username[:64])
+    queue_telemetry("normal_login_success", ip, "POST", "/login", severity_hint="low", user=username[:64])
     if _wants_html(request):
         resp = RedirectResponse(url="/account", status_code=303)
         resp.set_cookie("lab_session", f"sess_{row[1]}", httponly=False)
@@ -836,7 +849,7 @@ def register_page(request: Request):
 async def register_submit(request: Request, username: str = Form(...), email: str = Form(...), password: str = Form(...)):
     ip = _client_ip(request)
     if len(password) < 6:
-        await push_telemetry("weak_credential_policy", ip, "POST", "/register", severity_hint="low", user=username[:64], detail={"category": "broken_auth"})
+        queue_telemetry("weak_credential_policy", ip, "POST", "/register", severity_hint="low", user=username[:64], detail={"category": "broken_auth"})
     conn = sqlite3.connect(DB_PATH)
     try:
         conn.execute("INSERT INTO lab_users (username, password, role, email, notes) VALUES (?, ?, 'customer', ?, 'Registered via demo store')", (username, password, email))
@@ -883,13 +896,13 @@ async def checkout(request: Request, coupon: str = Form(default="")):
     ip = _client_ip(request)
     user = _user(request)
     if coupon and SQLI_RE.search(coupon):
-        await push_telemetry(
+        queue_telemetry(
             "sql_injection_attempt", ip, "POST", "/checkout", severity_hint="high", user=user,
             detail={"category": "sql_injection", "field": "coupon", "owasp": "A03:2021"},
         )
         return _html('<div class="panel"><h1>Checkout failed</h1><div class="notice err">Suspicious coupon pattern detected and logged by ARMAR.</div><p><a class="btn" href="/cart">Back to cart</a></p></div>', request, "Checkout rejected", 400)
     if coupon and XSS_RE.search(coupon):
-        await push_telemetry(
+        queue_telemetry(
             "xss_attempt", ip, "POST", "/checkout", severity_hint="high", user=user,
             detail={"category": "xss", "field": "coupon", "owasp": "A03:2021"},
         )
@@ -931,7 +944,7 @@ async def order_page(order_id: int, request: Request):
         return _html('<div class="panel"><h1>Order not found</h1><p><a class="btn" href="/account">My account</a></p></div>', request, "Order not found", 404)
     # Intentional IDOR sink (LAB ONLY): any visitor can read another synthetic order.
     if user != row[1]:
-        await push_telemetry(
+        queue_telemetry(
             "idor_attempt", ip, "GET", f"/orders/{order_id}", severity_hint="high", user=user,
             detail={"category": "idor", "requested_id": order_id, "owner": row[1], "owasp": "A01:2021"},
         )
@@ -970,7 +983,7 @@ async def contact_submit(request: Request, name: str = Form(...), message: str =
     ip = _client_ip(request)
     flagged = bool(XSS_RE.search(message) or XSS_RE.search(name))
     if flagged:
-        await push_telemetry("xss_attempt", ip, "POST", "/contact", severity_hint="high", detail={"category": "xss_stored", "owasp": "A03:2021"})
+        queue_telemetry("xss_attempt", ip, "POST", "/contact", severity_hint="high", detail={"category": "xss_stored", "owasp": "A03:2021"})
     conn = sqlite3.connect(DB_PATH)
     conn.execute("INSERT INTO contact_messages (name, message, created_at) VALUES (?, ?, ?)", (html.escape(name), html.escape(message), utc_iso()))
     conn.commit()
@@ -984,7 +997,7 @@ async def contact_submit(request: Request, name: str = Form(...), message: str =
 async def profile_page(request: Request, id: int = Query(default=1)):
     ip = _client_ip(request)
     if id != 1:
-        await push_telemetry("idor_attempt", ip, "GET", f"/profile?id={id}", severity_hint="high", detail={"category": "idor", "requested_id": id, "owasp": "A01:2021"})
+        queue_telemetry("idor_attempt", ip, "GET", f"/profile?id={id}", severity_hint="high", detail={"category": "idor", "requested_id": id, "owasp": "A01:2021"})
     conn = sqlite3.connect(DB_PATH)
     row = conn.execute("SELECT id, username, role, email, notes FROM lab_users WHERE id = ?", (id,)).fetchone()
     conn.close()
@@ -1003,7 +1016,7 @@ async def profile_page(request: Request, id: int = Query(default=1)):
 async def api_get_user(request: Request, user_id: int):
     ip = _client_ip(request)
     if user_id != 1:
-        await push_telemetry("idor_attempt", ip, "GET", f"/api/users/{user_id}", severity_hint="high", detail={"category": "idor", "requested_id": user_id, "owasp": "A01:2021"})
+        queue_telemetry("idor_attempt", ip, "GET", f"/api/users/{user_id}", severity_hint="high", detail={"category": "idor", "requested_id": user_id, "owasp": "A01:2021"})
     conn = sqlite3.connect(DB_PATH)
     row = conn.execute("SELECT id, username, role, email, notes FROM lab_users WHERE id = ?", (user_id,)).fetchone()
     conn.close()
@@ -1017,7 +1030,7 @@ async def api_virtual_file(request: Request, name: str = Query(default="welcome.
     """Virtual-only file endpoint (never reads host filesystem)."""
     ip = _client_ip(request)
     if TRAVERSAL_RE.search(name):
-        await push_telemetry("path_traversal_attempt", ip, "GET", "/api/files", severity_hint="high", detail={"category": "path_traversal", "requested_name": name[:80], "owasp": "A01:2021"})
+        queue_telemetry("path_traversal_attempt", ip, "GET", "/api/files", severity_hint="high", detail={"category": "path_traversal", "requested_name": name[:80], "owasp": "A01:2021"})
         return JSONResponse(status_code=400, content={"error": "Path traversal pattern detected (virtual sandbox only; no host file read)."})
     if name not in VIRTUAL_FILES:
         raise HTTPException(status_code=404, detail="Virtual file not found")
@@ -1029,7 +1042,7 @@ async def api_diagnostic(request: Request, cmd: str = Query(default="status")):
     """Non-executing command-injection pattern detector (NEVER executes shell commands)."""
     ip = _client_ip(request)
     if CMDI_RE.search(cmd):
-        await push_telemetry("command_injection_attempt", ip, "GET", "/api/diagnostic", severity_hint="critical", detail={"category": "command_injection", "owasp": "A03:2021", "executed": False})
+        queue_telemetry("command_injection_attempt", ip, "GET", "/api/diagnostic", severity_hint="critical", detail={"category": "command_injection", "owasp": "A03:2021", "executed": False})
         return JSONResponse(status_code=400, content={"error": "Command-like input detected and logged (non-executing safe sink).", "executed": False})
     return {"status": "ok", "command_checked": cmd[:40], "executed": False, "note": "Safe diagnostic sink only."}
 
@@ -1057,14 +1070,14 @@ async def upload_file(request: Request, file: UploadFile):
     conn.commit()
     conn.close()
     if flagged:
-        await push_telemetry("insecure_upload", ip, "POST", "/upload", severity_hint="high", detail={"category": "insecure_file_upload", "filename": filename, "extension": ext, "owasp": "A04:2021", "stored_on_disk": False})
+        queue_telemetry("insecure_upload", ip, "POST", "/upload", severity_hint="high", detail={"category": "insecure_file_upload", "filename": filename, "extension": ext, "owasp": "A04:2021", "stored_on_disk": False})
     return {"ok": True, "filename": filename, "extension": ext, "size_bytes": len(raw), "flagged": flagged, "stored_on_disk": False}
 
 
 @app.get("/admin", response_class=HTMLResponse)
 async def admin_page(request: Request):
     ip = _client_ip(request)
-    await push_telemetry("security_misconfiguration_probe", ip, "GET", "/admin", severity_hint="medium", detail={"category": "broken_access_control_admin", "owasp": "A05:2021"})
+    queue_telemetry("security_misconfiguration_probe", ip, "GET", "/admin", severity_hint="medium", detail={"category": "broken_access_control_admin", "owasp": "A05:2021"})
     body = """<div class="panel"><h1>Store Admin (exposed demo view)</h1>
       <div class="notice warn">This admin view is intentionally unprotected in the demo store.</div>
       <p>Environment: <code>LAB_DEBUG=true</code> · Synthetic DB: <code>lab.db</code> · Outbound access: <code>disabled</code></p>
@@ -1075,7 +1088,7 @@ async def admin_page(request: Request):
 @app.get("/api/misconfig-check")
 async def misconfig_check(request: Request):
     ip = _client_ip(request)
-    await push_telemetry("security_misconfiguration_probe", ip, "GET", "/api/misconfig-check", severity_hint="medium", detail={"category": "security_misconfiguration", "owasp": "A05:2021"})
+    queue_telemetry("security_misconfiguration_probe", ip, "GET", "/api/misconfig-check", severity_hint="medium", detail={"category": "security_misconfiguration", "owasp": "A05:2021"})
     return {"debug_enabled": True, "directory_listing_banner": True, "synthetic_env": "lab-only", "weak_headers": True}
 
 
@@ -1092,7 +1105,7 @@ async def catch_all(full_path: str, request: Request):
         key in path.lower() for key in ("wp-admin", "wp-login", ".env", "phpmyadmin", "backup", ".git", "config.php", "sql")
     )
     if is_probe:
-        await push_telemetry(
+        queue_telemetry(
             "directory_probe", ip, request.method, path, severity_hint="medium",
             detail={"category": "directory_probe", "target_path": path[:120], "owasp": "A05:2021"},
         )

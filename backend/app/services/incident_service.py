@@ -5,6 +5,7 @@ and manage mock containment actions with TTL expiry & rollback (SIMULATION ONLY)
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -15,6 +16,7 @@ from sqlalchemy.orm import Session
 from ..agents.common import trace_entry, utc_now_iso
 from ..agents.graph import get_graph
 from ..config import get_settings
+from ..database import SessionLocal
 from ..models import Incident, RealControl, SimulatedAction, utc_now
 from ..redaction import normalize_event
 from ..schemas import SecurityEvent
@@ -182,6 +184,11 @@ def _apply_result(incident: Incident, result: dict) -> None:
 async def _attach_ai_analysis(db: Session, incident: Incident) -> None:
     """Add schema-validated Gemini analysis (or an explicit unavailable status)."""
     analysis = await analyze_incident(db, incident)
+    _apply_ai_analysis(incident, analysis)
+
+
+def _apply_ai_analysis(incident: Incident, analysis: dict[str, Any]) -> None:
+    """Merge Gemini output into the incident sections. Never touches deterministic risk/actions."""
     if analysis.get("status") == "completed":
         # Distribute Gemini reasoning into each agent's result section so every
         # agent role is visibly Gemini-assisted when a key is configured.
@@ -240,6 +247,75 @@ async def _attach_ai_analysis(db: Session, incident: Incident) -> None:
             started_at=analysis.get("started_at"),
         )
     ]
+
+
+# Background Gemini analysis for live events: ingest must stay fast and atomic so
+# concurrent events from one attacker correlate into one incident. Gemini runs
+# after the deterministic result is committed, coalesced per incident.
+_AI_RUNNING: set[tuple[int, str]] = set()
+_AI_DIRTY: set[tuple[int, str]] = set()
+_AI_TASKS: set[asyncio.Task] = set()
+
+
+def _schedule_ai_analysis(incident_id: str) -> None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    task = loop.create_task(_attach_ai_analysis_bg(incident_id))
+    _AI_TASKS.add(task)
+    task.add_done_callback(_AI_TASKS.discard)
+
+
+async def _run_ai_once(incident_id: str) -> None:
+    db = SessionLocal()
+    try:
+        incident = db.get(Incident, incident_id)
+        if incident is None:
+            return
+        # Gemini reads the current incident, then we re-fetch the latest row
+        # before saving so concurrent event updates are never overwritten.
+        analysis = await analyze_incident(db, incident)
+        db.expire_all()
+        fresh = db.get(Incident, incident_id)
+        if fresh is None:
+            return
+        _apply_ai_analysis(fresh, analysis)
+        db.add(fresh)
+        db.commit()
+        db.refresh(fresh)
+        await manager.broadcast(
+            {
+                "type": "incident_updated",
+                "incident_id": fresh.id,
+                "status": fresh.status,
+                "risk_score": fresh.risk_score,
+                "risk_severity": fresh.risk_severity,
+                "case_version": fresh.case_version,
+                "ai_status": (fresh.report or {}).get("ai_status"),
+            }
+        )
+    except Exception:  # noqa: BLE001 - background AI must never break ingestion
+        db.rollback()
+    finally:
+        db.close()
+
+
+async def _attach_ai_analysis_bg(incident_id: str) -> None:
+    key = (id(asyncio.get_running_loop()), incident_id)
+    if key in _AI_RUNNING:
+        _AI_DIRTY.add(key)
+        return
+    _AI_RUNNING.add(key)
+    try:
+        while True:
+            _AI_DIRTY.discard(key)
+            await _run_ai_once(incident_id)
+            if key not in _AI_DIRTY:
+                break
+    finally:
+        _AI_RUNNING.discard(key)
+        _AI_DIRTY.discard(key)
 
 
 async def run_incident_pipeline(
@@ -353,7 +429,6 @@ async def ingest_decoy_event(db: Session, event: SecurityEvent, source_mode: str
 
         result = _run_graph(existing.id, existing.title, existing.source, merged)
         _apply_result(existing, result)
-        await _attach_ai_analysis(db, existing)
         existing.case_version = int(existing.case_version or 1) + 1
         db.add(existing)
         record_audit(
@@ -373,6 +448,7 @@ async def ingest_decoy_event(db: Session, event: SecurityEvent, source_mode: str
         db.refresh(existing)
         enforced = _auto_enforce(db, existing)
         enforcement_sync = _sync_live_enforcement(db, existing) if enforced else None
+        _schedule_ai_analysis(existing.id)
 
         await manager.broadcast(
             {
@@ -401,7 +477,6 @@ async def ingest_decoy_event(db: Session, event: SecurityEvent, source_mode: str
 
     result = _run_graph(incident_id, title, "decoy", [normalized])
     _apply_result(incident, result)
-    await _attach_ai_analysis(db, incident)
 
     db.add(incident)
     record_audit(
@@ -422,6 +497,7 @@ async def ingest_decoy_event(db: Session, event: SecurityEvent, source_mode: str
     db.refresh(incident)
     enforced = _auto_enforce(db, incident)
     enforcement_sync = _sync_live_enforcement(db, incident) if enforced else None
+    _schedule_ai_analysis(incident.id)
 
     await manager.broadcast(
         {

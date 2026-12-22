@@ -96,14 +96,26 @@ def _call_gemini(api_key: str, model: str, context: dict[str, Any]) -> dict[str,
     from google import genai
 
     client = genai.Client(api_key=api_key)
-    response = client.models.generate_content(
-        model=model,
-        contents=_prompt(context),
-        config={
-            "response_mime_type": "application/json",
-            "response_schema": GeminiAnalysis,
-        },
-    )
+    response = None
+    for attempt in range(3):
+        try:
+            response = client.models.generate_content(
+                model=model,
+                contents=_prompt(context),
+                config={
+                    "response_mime_type": "application/json",
+                    "response_schema": GeminiAnalysis,
+                },
+            )
+            break
+        except Exception as exc:
+            msg = str(exc)
+            transient = any(tag in msg for tag in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED"))
+            if not transient or attempt == 2:
+                raise
+            time.sleep(1.5 * (attempt + 1))
+    if response is None:
+        raise RuntimeError("Gemini returned no response.")
     raw_text = (response.text or "").strip()
     if not raw_text:
         raise ValueError("Gemini returned an empty response.")

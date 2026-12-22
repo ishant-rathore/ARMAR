@@ -166,7 +166,7 @@ class AIConfig(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
     provider: Mapped[str] = mapped_column(String(40), default="google_gemini")
-    model: Mapped[str] = mapped_column(String(80), default="gemini-2.5-flash")
+    model: Mapped[str] = mapped_column(String(80), default="gemini-3.5-flash-lite")
     api_key_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
     last_test_status: Mapped[str] = mapped_column(String(30), default="unconfigured")
     last_test_error: Mapped[str | None] = mapped_column(String(400), nullable=True)
