@@ -1,0 +1,80 @@
+services:
+  backend:
+    build: ./backend
+    ports:
+      - "8000:8000"
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      DATABASE_URL: ${DATABASE_URL:-sqlite:///./armar.db}
+      CORS_ORIGINS: ${CORS_ORIGINS:-["http://localhost:3000","http://127.0.0.1:3000"]}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
+      LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
+      APPROVAL_THRESHOLD: ${APPROVAL_THRESHOLD:-80}
+      ARMAR_DECOY_KEY: ${ARMAR_DECOY_KEY:-armar-local-decoy-key}
+      ARMAR_AUTH_SECRET: ${ARMAR_AUTH_SECRET:-armar-local-demo-hmac-secret-2026}
+      # Defense sync target inside the isolated Docker network.
+      TEST_LAB_URL: ${TEST_LAB_URL:-http://test-lab:3001}
+    networks:
+      - default
+      - lab_net
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      - test-lab
+
+  # Intentionally vulnerable target. Isolated: no outbound internet access
+  # (lab_net is an internal network), read-only root filesystem, no capabilities.
+  test-lab:
+    build: ./test-lab
+    ports:
+      - "3001:3001"
+    environment:
+      ARMAR_API_URL: http://backend:8000
+      ARMAR_DECOY_KEY: ${ARMAR_DECOY_KEY:-armar-local-decoy-key}
+      LAB_PUBLIC_URL: http://localhost:3001
+      LAB_DB_PATH: /tmp/lab.db
+      PYTHONDONTWRITEBYTECODE: "1"
+    networks:
+      - lab_net
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      - backend
+
+  decoy:
+    build: ./deception
+    ports:
+      - "8081:8081"
+      - "2222:2222"
+    environment:
+      BACKEND_URL: http://backend:8000
+      PUBLIC_BASE_URL: http://localhost:8081
+      ARMAR_DECOY_KEY: ${ARMAR_DECOY_KEY:-armar-local-decoy-key}
+      DECOY_HOST: 0.0.0.0
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      - backend
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "3000:3000"
+    environment:
+      NEXT_PUBLIC_API_URL: http://localhost:8000
+    depends_on:
+      - backend
+
+networks:
+  # Internal-only network: containers here cannot reach the internet.
+  lab_net:
+    internal: true
